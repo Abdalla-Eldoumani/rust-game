@@ -301,14 +301,19 @@ fn cmd_solution(lessons_root: &str, id: &str) -> Result<()> {
 }
 
 fn cmd_clear_all() -> Result<()> {
-    let uid = persistence::load().ok().and_then(|p| p.current_user_id);
-    if let Ok(p) = persistence::progress_path() { let _ = std::fs::remove_file(p); }
-    if let Ok(lp) = persistence::leaderboard_path() { let _ = std::fs::remove_file(lp); }
-    let work = crate::exercise::Exercise::working_dir()?;
-    if work.exists() { let _ = std::fs::remove_dir_all(&work); }
-    let sand = crate::util::data_dir()?.join("sandboxes");
-    if sand.exists() { let _ = std::fs::remove_dir_all(&sand); }
-    if let Some(id) = uid { let _ = crate::storage::clear_attempts_for_user(id); }
+    for dir in [Exercise::working_dir()?, util::data_dir()?.join("sandboxes")] {
+        if dir.exists() { fs::remove_dir_all(&dir)?; }
+    }
+    let user = persistence::update(|prog| {
+        // Everything goes except the login.
+        *prog = persistence::Progress {
+            current_user_id: prog.current_user_id,
+            current_username: prog.current_username.take(),
+            ..Default::default()
+        };
+        prog.current_user_id
+    })?;
+    if let Some(id) = user { storage::clear_attempts_for_user(id)?; }
     println!("Reset complete. Fresh start ready.");
     Ok(())
 }
