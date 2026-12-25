@@ -70,7 +70,8 @@ fn cmd_list(lessons_root: &str) -> Result<()> {
 
 fn cmd_start(lessons_root: &str, id: &str) -> Result<()> {
     let ex = load_by_id(lessons_root, id)?;
-    if !start_unlocked(lessons_root, id)? {
+    let force = env::var("RUST_GAME_FORCE").is_ok_and(|v| v == "1");
+    if !force && !exercise::is_unlocked(&exercise::load_all(lessons_root)?, &persistence::load()?, id) {
         anyhow::bail!("Exercise '{}' is locked. Complete the previous lesson first (or set RUST_GAME_FORCE=1).", id);
     }
     let work_dir = ex
@@ -192,62 +193,6 @@ fn cmd_check(lessons_root: &str, id: &str, timeout: Option<u64>) -> Result<()> {
         }
     }
     Ok(())
-}
-
-fn start_unlocked(lessons_root: &str, id: &str) -> Result<bool> {
-    if env::var("RUST_GAME_FORCE").ok().as_deref() == Some("1") { return Ok(true); }
-    let all = exercise::load_all(lessons_root)?;
-    let ex = match all.iter().find(|e| e.meta.id == id) { Some(e) => e, None => return Ok(false) };
-    let diff = ex.meta.difficulty.clone();
-    fn slug(id: &str) -> &str { id.rsplit('/').next().unwrap_or(id) }
-    fn rank(diff: &str, slug: &str) -> u32 {
-        let beginner: &[&str] = &[
-            "variables",
-            "control_flow_loops",
-            "arrays_slices_basics",
-            "functions",
-            "ownership",
-            "strings_utf8",
-            "pattern_matching_ergonomics",
-            "match_enums",
-            "hashmap",
-            "iterators",
-            "result_error",
-            "traits",
-        ];
-        let intermediate: &[&str] = &[
-            "lifetimes_longest",
-            "generics_asref_maxlen",
-            "result_map_errors",
-            "iterators_combinators",
-            "iterators_ownership",
-            "rc_refcell",
-            "thiserror",
-        ];
-        let advanced: &[&str] = &[
-            "arc_mutex_counter",
-            "arc_rwlock_counter",
-            "channels_mpsc",
-            "tokio_mpsc",
-            "tokio_timeout_race",
-            "traits_dyn_dispatch",
-        ];
-        let list = match diff { "beginner" => beginner, "intermediate" => intermediate, _ => advanced };
-        list.iter().position(|s| s == &slug).map(|i| i as u32).unwrap_or(999)
-    }
-    let mut same: Vec<&exercise::Exercise> = all.iter().filter(|e| e.meta.difficulty == diff).collect();
-    same.sort_by(|a,b| {
-        let ra = rank(&a.meta.difficulty, slug(&a.meta.id));
-        let rb = rank(&b.meta.difficulty, slug(&b.meta.id));
-        if ra != rb { return ra.cmp(&rb); }
-        a.meta.id.cmp(&b.meta.id)
-    });
-    let pos = same.iter().position(|e| e.meta.id == id).unwrap_or(0);
-    if pos == 0 { return Ok(true); }
-    let prev_id = &same[pos - 1].meta.id;
-    let prog = persistence::load().unwrap_or_default();
-    let completed = prog.exercises.get(prev_id).map(|e| e.completed).unwrap_or(false);
-    Ok(completed)
 }
 
 fn cmd_hint(lessons_root: &str, id: &str) -> Result<()> {
