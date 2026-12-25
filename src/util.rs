@@ -1,7 +1,7 @@
-//! Utilities: data dir resolution, editor launching, formatting.
+//! Utilities: data dir resolution, editor launching.
 
 use anyhow::{Context, Result};
-use std::{env, path::{Path, PathBuf}, process::Command};
+use std::{env, path::{Path, PathBuf}, process::{Child, Command}};
 
 /// `~/.rustlearn`, or wherever RUSTLEARN_DIR points.
 pub fn data_dir() -> Result<PathBuf> {
@@ -12,48 +12,47 @@ pub fn data_dir() -> Result<PathBuf> {
     Ok(base.join(".rustlearn"))
 }
 
-pub fn open_in_editor(path: &PathBuf) -> Result<()> {
-    if let Ok(editor) = env::var("EDITOR") {
-        let mut parts = editor.split_whitespace();
-        let cmd = parts.next().unwrap();
-        let args: Vec<String> = parts.map(|s| s.to_string()).collect();
-        Command::new(cmd)
-            .args(args)
-            .arg(path)
-            .status()
-            .with_context(|| format!("launch editor {:?}", editor))?;
-        return Ok(());
-    }
+/// Starts `$EDITOR`, or the system's choice for the file, and doesn't wait for it.
+pub fn open_in_editor(path: &Path) -> Result<Child> {
+    let editor = env::var("EDITOR").unwrap_or_default();
+    let mut words = editor.split_whitespace();
 
+    // On Windows `code` is a .cmd file, and only cmd finds those.
     #[cfg(target_os = "windows")]
-    {
-        Command::new("cmd").arg("/C").arg("start").arg(path).status()?;
-    }
+    let mut command = {
+        let mut command = Command::new("cmd");
+        command.arg("/C");
+        match words.next() {
+            Some(program) => command.arg(program),
+            // `start` takes its first quoted argument as a window title, so give it an empty one.
+            None => command.args(["start", ""]),
+        };
+        command
+    };
     #[cfg(target_os = "macos")]
-    {
-        Command::new("open").arg(path).status()?;
-    }
+    let mut command = Command::new(words.next().unwrap_or("open"));
     #[cfg(target_os = "linux")]
-    {
-        Command::new("xdg-open").arg(path).status()?;
-    }
-    Ok(())
+    let mut command = Command::new(words.next().unwrap_or("xdg-open"));
+
+    command.args(words).arg(path).spawn().with_context(|| {
+        format!("No editor started. Set EDITOR, or open {} yourself", path.display())
+    })
 }
 
 pub fn reveal_in_file_manager(path: &Path) -> Result<()> {
     #[cfg(target_os = "windows")]
     {
         let arg = format!("/select,{}", path.display());
-        Command::new("explorer").arg(arg).status()?;
+        Command::new("explorer").arg(arg).spawn()?;
     }
     #[cfg(target_os = "macos")]
     {
-        Command::new("open").arg("-R").arg(path).status()?;
+        Command::new("open").arg("-R").arg(path).spawn()?;
     }
     #[cfg(target_os = "linux")]
     {
         let dir = if path.is_file() { path.parent().unwrap_or(Path::new(".")) } else { path };
-        Command::new("xdg-open").arg(dir).status()?;
+        Command::new("xdg-open").arg(dir).spawn()?;
     }
     Ok(())
 }
