@@ -59,8 +59,11 @@ pub fn open() -> Result<Connection> {
 }
 
 pub fn register_user(username: &str, password: &str) -> Result<User> {
-    let hash = bcrypt::hash(password, bcrypt::DEFAULT_COST)?;
     let conn = open()?;
+    let taken: bool = conn.query_row("SELECT EXISTS (SELECT 1 FROM users WHERE username = ?1)", params![username], |r| r.get(0))?;
+    anyhow::ensure!(!taken, "The username {username} is taken. Log in, or pick another one.");
+
+    let hash = bcrypt::hash(password, bcrypt::DEFAULT_COST)?;
     conn.execute(
         "INSERT INTO users (username, password_hash) VALUES (?1, ?2)",
         params![username, hash],
