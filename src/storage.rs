@@ -8,9 +8,6 @@ use std::path::PathBuf;
 pub struct User {
     pub id: i64,
     pub username: String,
-    pub password_hash: String,
-    pub display_name: Option<String>,
-    pub avatar: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -24,10 +21,7 @@ pub struct Attempt {
 }
 
 fn db_path() -> Result<PathBuf> {
-    let mut p = crate::persistence::progress_path()?;
-    p.pop();
-    p.push("app.db");
-    Ok(p)
+    Ok(crate::util::data_dir()?.join("app.db"))
 }
 
 pub fn open() -> Result<Connection> {
@@ -40,9 +34,7 @@ pub fn open() -> Result<Connection> {
         CREATE TABLE IF NOT EXISTS users (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             username TEXT UNIQUE NOT NULL,
-            password_hash TEXT NOT NULL,
-            display_name TEXT,
-            avatar TEXT
+            password_hash TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS attempts (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -68,43 +60,21 @@ pub fn register_user(username: &str, password: &str) -> Result<User> {
         "INSERT INTO users (username, password_hash) VALUES (?1, ?2)",
         params![username, hash],
     )?;
-    let id = conn.last_insert_rowid();
-    Ok(User { id, username: username.to_string(), password_hash: String::from("<redacted>"), display_name: None, avatar: None })
+    Ok(User { id: conn.last_insert_rowid(), username: username.to_string() })
 }
 
 pub fn authenticate(username: &str, password: &str) -> Result<Option<User>> {
-    let conn = open()?;
-    let row = conn
+    let row = open()?
         .query_row(
-            "SELECT id, username, password_hash, display_name, avatar FROM users WHERE username = ?1",
+            "SELECT id, username, password_hash FROM users WHERE username = ?1",
             params![username],
-            |r| {
-                Ok(User {
-                    id: r.get(0)?,
-                    username: r.get(1)?,
-                    password_hash: r.get(2)?,
-                    display_name: r.get(3).ok(),
-                    avatar: r.get(4).ok(),
-                })
-            },
+            |r| Ok((User { id: r.get(0)?, username: r.get(1)? }, r.get::<_, String>(2)?)),
         )
         .optional()?;
-    if let Some(mut u) = row {
-        if bcrypt::verify(password, &u.password_hash).unwrap_or(false) {
-            u.password_hash = String::from("<redacted>");
-            return Ok(Some(u));
-        }
+    match row {
+        Some((user, hash)) if bcrypt::verify(password, &hash)? => Ok(Some(user)),
+        _ => Ok(None),
     }
-    Ok(None)
-}
-
-pub fn upsert_profile(user_id: i64, display_name: Option<String>, avatar: Option<String>) -> Result<()> {
-    let conn = open()?;
-    conn.execute(
-        "UPDATE users SET display_name = ?1, avatar = ?2 WHERE id = ?3",
-        params![display_name, avatar, user_id],
-    )?;
-    Ok(())
 }
 
 pub fn record_attempt(user_id: i64, lesson_id: &str, passed: bool, duration_secs: Option<u64>, timestamp: i64) -> Result<()> {
