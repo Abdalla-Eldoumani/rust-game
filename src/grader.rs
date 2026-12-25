@@ -143,4 +143,28 @@ difficulty = "beginner"
         assert!(!out.passed);
         assert!(out.output.contains("left: 41"), "{}", out.output);
     }
+
+    #[test]
+    fn a_loop_that_never_ends_is_stopped() {
+        let tmp = tempdir().unwrap();
+        let sandboxes = tmp.path().join("sandboxes");
+        let ex = make_ex(tmp.path(), "", "#[test] fn spins(){ crate::spin(); }\n");
+        let user = tmp.path().join("user.rs");
+        fs::write(&user, r#"
+            pub fn spin() {
+                loop {
+                    std::fs::write("alive", "").unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+        "#).unwrap();
+
+        let out = grade_in(&sandboxes, &ex, &user, 1).unwrap();
+        assert!(!out.passed);
+
+        let alive = sandboxes.join("x_y").join("alive");
+        fs::remove_file(&alive).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!alive.exists(), "the test program is still running after the time limit");
+    }
 }
