@@ -3,14 +3,9 @@
 /// - Optionally use `mut` and reassign
 /// - Return its value
 ///
-/// You can compile/test with:
-///   rust-game check --id intro/variables
-///
-/// Also try:
-///   rust-game hint --id intro/variables
+/// Press Check in the window, or run this in the project's folder:
+///   cargo run --bin rust-game -- check intro/variables
 pub fn answer() -> i32 {
     // TODO: make this return 42
     0
 }
-
-
