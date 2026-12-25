@@ -2,13 +2,10 @@
 
 use crate::{
     exercise::{self, Exercise},
-    grader,
-    persistence::{self, ExerciseProgress},
-    util,
+    grader, persistence, storage, util,
 };
 use anyhow::{Context, Result};
 use colored::*;
-use indicatif::{ProgressBar, ProgressStyle};
 use std::env;
 use std::{fs, path::PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -87,13 +84,12 @@ fn cmd_start(lessons_root: &str, id: &str) -> Result<()> {
         fs::copy(&ex.starter_rs, &work_file)?;
         println!("Initialized working copy at {:?}", work_file);
     }
-    let mut prog = persistence::load().unwrap_or_default();
-    let entry = prog.exercises.entry(ex.meta.id.clone()).or_insert(ExerciseProgress::default());
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
-    if entry.first_started_at.is_none() { entry.first_started_at = Some(now); }
-    entry.last_started_at = Some(now);
-    persistence::save(&prog)?;
-    Ok(())
+    let now = now();
+    persistence::update(|prog| {
+        let entry = prog.exercises.entry(ex.meta.id).or_default();
+        entry.first_started_at.get_or_insert(now);
+        entry.last_started_at = Some(now);
+    })
 }
 
 fn cmd_open(id: &str) -> Result<()> {
@@ -114,82 +110,91 @@ fn cmd_open(id: &str) -> Result<()> {
     Ok(())
 }
 
-fn cmd_check(lessons_root: &str, id: &str, timeout: Option<u64>) -> Result<()> {
-    let ex = load_by_id(lessons_root, id)?;
+fn started_file(ex: &Exercise) -> Result<std::path::PathBuf> {
     let file = ex.working_file()?;
     if !file.exists() {
-        anyhow::bail!("Working file not found: {:?}. Run `start` first.", file);
+        anyhow::bail!("Nothing to work on yet: {} isn't there. Start the lesson first.", file.display());
     }
+    Ok(file)
+}
 
+fn now() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64
+}
+
+pub struct CheckReport {
+    pub passed: bool,
+    /// What the compiler or the tests printed.
+    pub output: String,
+    /// Points for this pass. Only the first pass of a lesson earns any.
+    pub points: u32,
+}
+
+/// Runs the lesson's tests on the working copy and records the attempt.
+pub fn check(lessons_root: &str, id: &str, timeout: Option<u64>) -> Result<CheckReport> {
+    let ex = load_by_id(lessons_root, id)?;
+    let file = started_file(&ex)?;
     let timeout = timeout.or(ex.meta.timeout_secs).unwrap_or(15);
-
-    let bar = ProgressBar::new_spinner();
-    bar.set_style(ProgressStyle::with_template("{spinner} Running tests... {msg}").unwrap());
-    bar.enable_steady_tick(std::time::Duration::from_millis(100));
-
     let outcome = grader::grade(&ex, &file, timeout)?;
-    bar.finish_and_clear();
+    let now = now();
 
-    if outcome.passed {
-        println!("{}", "All tests passed 🎉".green().bold());
-        let mut prog = persistence::load().unwrap_or_default();
-        let lesson_id = ex.meta.id.clone();
-        let (now, points, should_award, last_duration_secs) = {
-            let entry = prog.exercises.entry(lesson_id.clone()).or_insert(ExerciseProgress::default());
+    let (points, user, duration) = persistence::update(|prog| {
+        let entry = prog.exercises.entry(ex.meta.id.clone()).or_default();
+        entry.attempts += 1;
+        let mut points = 0;
+        if outcome.passed {
             entry.completed = true;
-            entry.attempts += 1;
-            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
             entry.completed_at = Some(now);
             if let Some(start) = entry.last_started_at {
-                let dur = (now - start).max(0) as u64;
-                entry.last_duration_secs = Some(dur);
-                entry.best_duration_secs = Some(entry.best_duration_secs.map(|b| b.min(dur)).unwrap_or(dur));
+                let duration = (now - start).max(0) as u64;
+                entry.last_duration_secs = Some(duration);
+                entry.best_duration_secs = Some(entry.best_duration_secs.map_or(duration, |best| best.min(duration)));
             }
-            let points = match ex.meta.difficulty.as_str() { "beginner" => 10, "intermediate" => 25, _ => 50 };
-            let should_award = entry.points_earned == 0;
-            let last_duration_secs = entry.last_duration_secs;
-            (now, points, should_award, last_duration_secs)
-        };
-        if should_award {
-            prog.total_points = prog.total_points.saturating_add(points as u32);
-            if points >= 50 && !prog.badges.contains(&"First Advanced".to_string()) {
-                prog.badges.push("First Advanced".to_string());
+            if entry.points_earned == 0 {
+                points = match ex.meta.difficulty.as_str() { "beginner" => 10, "intermediate" => 25, _ => 50 };
+                entry.points_earned = points;
             }
-            if prog.exercises.values().filter(|e| e.completed).count() as u32 >= 5 && !prog.badges.contains(&"Getting Serious".to_string()) {
-                prog.badges.push("Getting Serious".to_string());
-            }
-            if prog.total_points >= 100 && !prog.badges.contains(&"Century".to_string()) {
-                prog.badges.push("Century".to_string());
-            }
-            let name = prog.display_name.clone().unwrap_or_else(|| "Player".to_string());
-            let avatar = prog.avatar.clone();
-            let lb = persistence::LeaderboardEntry { name, avatar, lesson_id: lesson_id.clone(), points: points as u32, duration_secs: last_duration_secs, timestamp: now };
-            let _ = persistence::add_leaderboard_entry(lb);
-            if let Some(ent) = prog.exercises.get_mut(&lesson_id) { ent.points_earned = points; }
         }
-        persistence::save(&prog)?;
-        if let Some(uid) = prog.current_user_id {
-            let _ = crate::storage::record_attempt(uid, &lesson_id, true, last_duration_secs, now);
+        let duration = entry.last_duration_secs.filter(|_| outcome.passed);
+        prog.total_points += points;
+        award_badges(prog, points);
+        (points, prog.current_user_id, duration)
+    })?;
+    if let Some(user) = user {
+        storage::record_attempt(user, id, outcome.passed, duration, now)?;
+    }
+    Ok(CheckReport { passed: outcome.passed, output: outcome.stdout + &outcome.stderr, points })
+}
+
+fn award_badges(prog: &mut persistence::Progress, points: u32) {
+    let completed = prog.exercises.values().filter(|e| e.completed).count();
+    for (badge, earned) in [
+        ("First Advanced", points >= 50),
+        ("Getting Serious", completed >= 5),
+        ("Century", prog.total_points >= 100),
+    ] {
+        if earned && !prog.badges.iter().any(|b| b == badge) {
+            prog.badges.push(badge.to_string());
+        }
+    }
+}
+
+fn cmd_check(lessons_root: &str, id: &str, timeout: Option<u64>) -> Result<()> {
+    println!("Running the tests...");
+    let report = check(lessons_root, id, timeout)?;
+    if report.passed {
+        println!("{}", "All tests passed".green().bold());
+        if report.points > 0 { println!("+{} points", report.points); }
+        if let Some(next) = exercise::next_open(&exercise::load_all(lessons_root)?, &persistence::load()?, id) {
+            println!("Next: {}", next.meta.id);
         }
     } else {
         println!("{}", "Some tests failed".red().bold());
-        if !outcome.stdout.is_empty() { println!("stdout:\n{}", outcome.stdout); }
-        if !outcome.stderr.is_empty() {
-            println!("stderr:\n{}", outcome.stderr);
-            let codes = extract_error_codes(&outcome.stderr);
-            if !codes.is_empty() {
-                println!("Help:");
-                for c in codes { println!("  - https://doc.rust-lang.org/error_codes/{}.html", c); }
-            }
-        }
-        let mut prog = persistence::load().unwrap_or_default();
-        let entry = prog.exercises.entry(ex.meta.id.clone()).or_insert(ExerciseProgress::default());
-        entry.attempts += 1;
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
-        let lesson_id = ex.meta.id.clone();
-        persistence::save(&prog)?;
-        if let Some(uid) = prog.current_user_id {
-            let _ = crate::storage::record_attempt(uid, &lesson_id, false, None, now);
+        println!("{}", report.output);
+        let codes = extract_error_codes(&report.output);
+        if !codes.is_empty() {
+            println!("Help:");
+            for c in codes { println!("  - https://doc.rust-lang.org/error_codes/{}.html", c); }
         }
     }
     Ok(())
