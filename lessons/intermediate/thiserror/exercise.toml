@@ -1,6 +1,7 @@
 title = "Error Handling: thiserror"
 difficulty = "intermediate"
-hint = "Define an enum with #[derive(thiserror::Error)] and implement Display."
+hint = "Define an enum with #[derive(Debug, thiserror::Error)] and give each variant an #[error(...)] line."
 timeout_secs = 20
 
-
+[dependencies]
+thiserror = "1"
