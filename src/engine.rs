@@ -17,7 +17,7 @@ pub fn run(lessons_root: String, cmd: Command) -> Result<()> {
         Command::Open { id } => cmd_open(&lessons_root, &id),
         Command::Check { id, timeout } => cmd_check(&lessons_root, &id, timeout),
         Command::Hint { id } => cmd_hint(&lessons_root, &id),
-        Command::Progress => cmd_progress(),
+        Command::Progress => cmd_progress(&lessons_root),
         Command::Reset { id } => cmd_reset(&lessons_root, &id),
         Command::CheckAll => cmd_check_all(&lessons_root),
         Command::Validate => cmd_validate(&lessons_root),
@@ -54,9 +54,18 @@ fn cmd_list(lessons_root: &str) -> Result<()> {
         println!("No exercises found under '{}'", lessons_root);
         return Ok(());
     }
-    for x in xs {
+    let progress = persistence::load()?;
+    for x in &xs {
+        let state = if progress.is_completed(&x.meta.id) {
+            "done"
+        } else if exercise::is_unlocked(&xs, &progress, &x.meta.id) {
+            "open"
+        } else {
+            "locked"
+        };
         println!(
-            "{}  {}  [{}]",
+            "{:<7} {}  {}  [{}]",
+            state,
             x.meta.id.bold(),
             x.meta.title,
             x.meta.difficulty
@@ -215,13 +224,20 @@ fn extract_error_codes(stderr: &str) -> Vec<String> {
     out
 }
 
-fn cmd_progress() -> Result<()> {
-    let prog = persistence::load().unwrap_or_default();
+fn cmd_progress(lessons_root: &str) -> Result<()> {
+    let prog = persistence::load()?;
     if prog.exercises.is_empty() {
         println!("No progress yet. Start an exercise!");
         return Ok(());
     }
-    for (id, e) in prog.exercises { let status = if e.completed { "completed" } else { "in progress" }; println!("{} - {} (attempts: {})", id, status, e.attempts); }
+    for ex in exercise::load_all(lessons_root)? {
+        if let Some(e) = prog.exercises.get(&ex.meta.id) {
+            let status = if e.completed { "completed" } else { "in progress" };
+            println!("{} - {} (attempts: {})", ex.meta.id, status, e.attempts);
+        }
+    }
+    println!("{} points", prog.total_points);
+    if !prog.badges.is_empty() { println!("Badges: {}", prog.badges.join(", ")); }
     Ok(())
 }
 
