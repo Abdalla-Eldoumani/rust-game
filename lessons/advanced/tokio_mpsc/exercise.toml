@@ -3,4 +3,5 @@ difficulty = "advanced"
 hint = "Use tokio::sync::mpsc; spawn tasks and collect received values."
 timeout_secs = 40
 
-
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"] }
