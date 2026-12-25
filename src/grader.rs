@@ -20,10 +20,8 @@ pub struct GradeOutcome {
 pub fn grade(ex: &Exercise, user_src: &Path, timeout_secs: u64) -> Result<GradeOutcome> {
     let proj = sandbox_dir_for(ex)?;
 
-    if !proj.exists() {
-        fs::create_dir_all(&proj)?;
-        write_cargo_toml(&proj)?;
-    }
+    fs::create_dir_all(&proj)?;
+    fs::write(proj.join("Cargo.toml"), cargo_toml(ex)?)?;
 
     let src_dir = proj.join("src");
     fs::create_dir_all(&src_dir)?;
@@ -63,18 +61,15 @@ pub fn grade(ex: &Exercise, user_src: &Path, timeout_secs: u64) -> Result<GradeO
     Ok(GradeOutcome { passed: status.success(), stdout, stderr })
 }
 
-fn write_cargo_toml(root: &Path) -> Result<()> {
-    let cargo = r#"[package]
-name = "exercise_sandbox"
-version = "0.1.0"
-edition = "2021"
-
-[dependencies]
-thiserror = "1"
-tokio = { version = "1", features = ["rt-multi-thread","macros","sync"] }
-"#;
-    fs::write(root.join("Cargo.toml"), cargo)?;
-    Ok(())
+fn cargo_toml(ex: &Exercise) -> Result<String> {
+    let mut manifest = toml::toml! {
+        [package]
+        name = "exercise_sandbox"
+        version = "0.1.0"
+        edition = "2024"
+    };
+    manifest.insert("dependencies".to_string(), ex.meta.dependencies.clone().into());
+    Ok(toml::to_string(&manifest)?)
 }
 
 fn sandbox_dir_for(ex: &Exercise) -> Result<std::path::PathBuf> {
