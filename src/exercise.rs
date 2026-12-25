@@ -1,5 +1,6 @@
 //! Exercise models and loader.
 
+use crate::persistence::Progress;
 use serde::Deserialize;
 use std::{fs, path::{Path, PathBuf}};
 use anyhow::{Context, Result};
@@ -35,6 +36,16 @@ impl Exercise {
         Ok(Self::working_dir()?.join(self.meta.id.replace('/', "_")).join("lib.rs"))
     }
 }
+
+/// The order lessons unlock in. One that isn't listed goes to the end of its tier.
+const ORDER: &[&str] = &[
+    "intro/variables", "intro/control_flow_loops", "intro/arrays_slices_basics", "intro/functions",
+    "intro/ownership", "intro/ownership_slices", "intro/strings_utf8", "intro/pattern_matching_ergonomics",
+    "intro/match_enums", "intro/hashmap", "intro/iterators", "intro/result_error", "intro/traits",
+    "intermediate/lifetimes_longest", "intermediate/result_map_errors", "intermediate/iterators_combinators",
+    "intermediate/iterators_ownership", "intermediate/rc_refcell", "intermediate/thiserror",
+    "advanced/arc_mutex_counter", "advanced/channels_mpsc", "advanced/tokio_mpsc", "advanced/traits_dyn_dispatch",
+];
 
 pub fn load_all(lessons_root: &str) -> Result<Vec<Exercise>> {
     let mut out = Vec::new();
@@ -77,8 +88,31 @@ pub fn load_all(lessons_root: &str) -> Result<Vec<Exercise>> {
         });
     }
 
-    out.sort_by(|a, b| a.meta.id.cmp(&b.meta.id));
+    out.sort_by_key(|e| {
+        let place = ORDER.iter().position(|id| *id == e.meta.id).unwrap_or(ORDER.len());
+        (tier(&e.meta.difficulty), place, e.meta.id.clone())
+    });
     Ok(out)
+}
+
+fn tier(difficulty: &str) -> u8 {
+    match difficulty { "beginner" => 0, "intermediate" => 1, _ => 2 }
+}
+
+/// A lesson opens once the one before it in its tier is done. The first of each tier is always open.
+pub fn is_unlocked(lessons: &[Exercise], progress: &Progress, id: &str) -> bool {
+    let Some(pos) = lessons.iter().position(|e| e.meta.id == id) else { return false };
+    let difficulty = &lessons[pos].meta.difficulty;
+    match lessons[..pos].iter().rfind(|e| &e.meta.difficulty == difficulty) {
+        Some(previous) => progress.is_completed(&previous.meta.id),
+        None => true,
+    }
+}
+
+/// The next lesson after `id` that is open.
+pub fn next_open<'a>(lessons: &'a [Exercise], progress: &Progress, id: &str) -> Option<&'a Exercise> {
+    let pos = lessons.iter().position(|e| e.meta.id == id)?;
+    lessons[pos + 1..].iter().find(|e| is_unlocked(lessons, progress, &e.meta.id))
 }
 
 #[cfg(test)]
