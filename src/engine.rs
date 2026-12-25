@@ -292,10 +292,7 @@ fn cmd_solution(lessons_root: &str, id: &str) -> Result<()> {
     let sol = ex.root.join("solution.rs");
     if sol.exists() {
         println!("Solution: {}", sol.display());
-        if let Ok(data) = std::fs::read_to_string(&sol) {
-            let preview: String = data.lines().take(40).collect::<Vec<_>>().join("\n");
-            println!("{}\n...", preview);
-        }
+        println!("{}", fs::read_to_string(&sol)?);
     } else {
         println!("No official solution for {}", id);
     }
