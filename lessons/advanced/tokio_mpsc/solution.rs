@@ -11,7 +11,6 @@ pub async fn fan_in(workers: usize) -> Vec<usize> {
     drop(tx);
     let mut out = Vec::new();
     while let Some(v) = rx.recv().await { out.push(v); }
+    out.sort();
     out
 }
-
-
