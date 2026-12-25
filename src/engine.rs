@@ -283,7 +283,8 @@ fn cmd_validate(lessons_root: &str) -> Result<()> {
             ok = false; println!("Invalid difficulty for {}: {}", ex.meta.id, ex.meta.difficulty);
         }
     }
-    if ok { println!("All lesson metadata OK ({} lessons)", all.len()); }
+    anyhow::ensure!(ok, "Some lessons need fixing");
+    println!("All lesson metadata OK ({} lessons)", all.len());
     Ok(())
 }
 
