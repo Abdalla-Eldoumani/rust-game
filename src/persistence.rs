@@ -82,9 +82,8 @@ pub fn progress_path() -> Result<PathBuf> {
 pub fn load() -> Result<Progress> {
     let p = progress_path()?;
     if !p.exists() { return Ok(Progress::default()); }
-    let data = fs::read_to_string(p)?;
-    let prog: Progress = serde_json::from_str(&data).context("parse progress")?;
-    Ok(prog)
+    let data = fs::read_to_string(&p)?;
+    serde_json::from_str(&data).with_context(|| format!("{} is damaged, so nothing was written over it", p.display()))
 }
 
 pub fn save(progress: &Progress) -> Result<()> {
@@ -92,6 +91,15 @@ pub fn save(progress: &Progress) -> Result<()> {
     let data = serde_json::to_string_pretty(progress)?;
     fs::write(p, data)?;
     Ok(())
+}
+
+/// Loads the progress, changes it and saves it. A file that can't be read is an error here,
+/// so it never gets replaced by an empty one.
+pub fn update<T>(change: impl FnOnce(&mut Progress) -> T) -> Result<T> {
+    let mut progress = load()?;
+    let result = change(&mut progress);
+    save(&progress)?;
+    Ok(result)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
