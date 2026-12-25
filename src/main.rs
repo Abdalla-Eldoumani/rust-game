@@ -1,14 +1,8 @@
 //! CLI entry for the Rust learning game.
 
-mod engine;
-mod exercise;
-mod grader;
-mod persistence;
-mod util;
-
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use engine::Command as EngineCommand;
+use rust_game::engine::{self, Command as EngineCommand};
 
 #[derive(Parser)]
 #[command(name = "rust-game")]
