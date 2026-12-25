@@ -41,6 +41,12 @@ impl Default for Progress {
     }
 }
 
+impl Progress {
+    pub fn is_completed(&self, id: &str) -> bool {
+        self.exercises.get(id).is_some_and(|e| e.completed)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExerciseProgress {
     pub attempts: u32,
