@@ -7,18 +7,18 @@ use crate::{
 use anyhow::{Context, Result};
 use colored::*;
 use std::env;
-use std::{fs, path::PathBuf};
+use std::fs;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn run(lessons_root: String, cmd: Command) -> Result<()> {
     match cmd {
         Command::List => cmd_list(&lessons_root),
         Command::Start { id } => cmd_start(&lessons_root, &id),
-        Command::Open { id } => cmd_open(&id),
+        Command::Open { id } => cmd_open(&lessons_root, &id),
         Command::Check { id, timeout } => cmd_check(&lessons_root, &id, timeout),
         Command::Hint { id } => cmd_hint(&lessons_root, &id),
         Command::Progress => cmd_progress(),
-        Command::Reset { id } => cmd_reset(&id),
+        Command::Reset { id } => cmd_reset(&lessons_root, &id),
         Command::CheckAll => cmd_check_all(&lessons_root),
         Command::Validate => cmd_validate(&lessons_root),
         Command::Solution { id } => cmd_solution(&lessons_root, &id),
@@ -92,21 +92,10 @@ fn cmd_start(lessons_root: &str, id: &str) -> Result<()> {
     })
 }
 
-fn cmd_open(id: &str) -> Result<()> {
-    let dummy_meta = crate::exercise::ExerciseMeta {
-        id: id.to_string(),
-        title: "".into(),
-        difficulty: "beginner".into(),
-        hint: None,
-        timeout_secs: None,
-    };
-    let ex = Exercise { meta: dummy_meta, root: PathBuf::new(), starter_rs: PathBuf::new(), tests_rs: PathBuf::new(), solution_rs: None, explanation_md: None };
-    let file = ex.working_file()?;
-    if !file.exists() {
-        anyhow::bail!("Working file not found: {:?}. Run `start` first to create it, then edit this file.", file);
-    }
-    util::open_in_editor(&file)?;
-    let _ = util::reveal_in_file_manager(&file);
+fn cmd_open(lessons_root: &str, id: &str) -> Result<()> {
+    let file = started_file(&load_by_id(lessons_root, id)?)?;
+    // An editor that runs in this terminal needs it until it quits.
+    util::open_in_editor(&file)?.wait()?;
     Ok(())
 }
 
@@ -236,13 +225,12 @@ fn cmd_progress() -> Result<()> {
     Ok(())
 }
 
-fn cmd_reset(id: &str) -> Result<()> {
-    let dummy_meta = crate::exercise::ExerciseMeta { id: id.to_string(), title: "".into(), difficulty: "beginner".into(), hint: None, timeout_secs: None };
-    let ex = Exercise { meta: dummy_meta, root: PathBuf::new(), starter_rs: PathBuf::new(), tests_rs: PathBuf::new(), solution_rs: None, explanation_md: None };
+fn cmd_reset(lessons_root: &str, id: &str) -> Result<()> {
+    let ex = load_by_id(lessons_root, id)?;
     let dir = ex.working_file()?.parent().unwrap().to_path_buf();
-    if dir.exists() { fs::remove_dir_all(&dir)?; println!("Reset working dir {:?}", dir); } else { println!("No working dir for {}", id); }
-    let sandbox = crate::util::data_dir()?.join("sandboxes").join(id.replace('/', "_"));
-    if sandbox.exists() { fs::remove_dir_all(&sandbox)?; println!("Reset sandbox dir {:?}", sandbox); }
+    if dir.exists() { fs::remove_dir_all(&dir)?; println!("Reset working dir {}", dir.display()); } else { println!("No working dir for {}", id); }
+    let sandbox = util::data_dir()?.join("sandboxes").join(id.replace('/', "_"));
+    if sandbox.exists() { fs::remove_dir_all(&sandbox)?; println!("Reset sandbox dir {}", sandbox.display()); }
     Ok(())
 }
 
