@@ -1,611 +1,544 @@
+//! The window: lessons on the left, the picked lesson and its test output on the right.
+
 use anyhow::Result;
-use eframe::egui;
-use std::sync::{Arc, Mutex};
-use webbrowser;
-use egui::WidgetText;
+use eframe::egui::{self, Color32, RichText};
+use rust_game::{
+    engine::{self, CheckReport, Command},
+    exercise::{self, Exercise},
+    persistence::{self, Progress},
+    quiz::{self, QuizConfig},
+    storage, util,
+};
+use std::{
+    collections::HashMap,
+    fs,
+    path::Path,
+    sync::mpsc::{self, Receiver},
+    thread,
+};
 
-#[derive(Default, Clone)]
-struct AppState {
+const THEMES: [&str; 3] = ["Dark", "Light", "Ocean"];
+const RESOURCES: [(&str, &str); 10] = [
+    ("Rust Book", "https://doc.rust-lang.org/book/"),
+    ("Rust by Example", "https://doc.rust-lang.org/rust-by-example/"),
+    ("Rustlings", "https://github.com/rust-lang/rustlings"),
+    ("Exercism", "https://exercism.org/tracks/rust"),
+    ("Cheats.rs", "https://cheats.rs/"),
+    ("Rust Design Patterns", "https://rust-unofficial.github.io/patterns/"),
+    ("Awesome Rust", "https://github.com/rust-unofficial/awesome-rust"),
+    ("Tokio", "https://tokio.rs/"),
+    ("Bevy", "https://bevyengine.org/"),
+    ("Rust Course", "https://www.youtube.com/watch?v=rQ_J9WH6CGk"),
+];
+
+struct GuiApp {
     lessons_root: String,
-    selected_id: Option<String>,
-    exercises: Vec<(String, String, String)>,
-    last_output: String,
-    filter_text: String,
-    show_only_incomplete: bool,
-    show_output_tab: bool,
-    text_scale: f32,
-    auth_username: String,
-    auth_password: String,
-    auth_show_password: bool,
-}
-
-pub struct GuiApp {
-    state: Arc<Mutex<AppState>>,
+    lessons: Vec<Exercise>,
+    progress: Progress,
+    selected: Option<String>,
+    quiz: Option<QuizConfig>,
+    /// The option picked for each quiz question.
+    quiz_picks: HashMap<usize, usize>,
+    output: String,
+    /// A check that is still running, on its own thread so the window keeps responding.
+    checking: Option<Receiver<Result<CheckReport>>>,
+    filter: String,
+    only_incomplete: bool,
+    username: String,
+    password: String,
+    show_password: bool,
+    confirm_clear: bool,
 }
 
 impl GuiApp {
-    fn is_unlocked(state: &AppState, id: &str) -> bool {
-        let Ok(lessons) = rust_game::exercise::load_all(&state.lessons_root) else { return false };
-        let Ok(progress) = rust_game::persistence::load() else { return false };
-        rust_game::exercise::is_unlocked(&lessons, &progress, id)
-    }
-
-    fn next_unlocked_id(state: &AppState, current_id: &str) -> Option<String> {
-        if let Ok(list) = rust_game::exercise::load_all(&state.lessons_root) {
-            if let Some((idx, _)) = list.iter().enumerate().find(|(_, e)| e.meta.id == current_id) {
-                for j in (idx + 1)..list.len() {
-                    let nid = &list[j].meta.id;
-                    if Self::is_unlocked(state, nid) { return Some(nid.clone()); }
-                }
-            }
-        }
-        None
-    }
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let mut visuals = egui::Visuals::dark();
-        visuals.window_rounding = 8.0.into();
-        visuals.panel_fill = egui::Color32::from_rgb(22, 24, 28);
-        cc.egui_ctx.set_visuals(visuals);
+        let mut app = Self {
+            lessons_root: "lessons".to_string(),
+            lessons: Vec::new(),
+            progress: Progress::default(),
+            selected: None,
+            quiz: None,
+            quiz_picks: HashMap::new(),
+            output: String::new(),
+            checking: None,
+            filter: String::new(),
+            only_incomplete: false,
+            username: String::new(),
+            password: String::new(),
+            show_password: false,
+            confirm_clear: false,
+        };
+        app.reload();
 
         let mut style = (*cc.egui_ctx.style()).clone();
         style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-        style.spacing.button_padding = egui::vec2(12.0, 8.0);
+        style.spacing.button_padding = egui::vec2(10.0, 6.0);
+        // As tall as a button, so labels next to buttons line up with them.
+        style.spacing.interact_size.y = 26.0;
         cc.egui_ctx.set_style(style);
-        let mut state = AppState {
-            lessons_root: "lessons".to_string(),
-            text_scale: 1.0,
-            auth_show_password: true,
-            ..Default::default()
-        };
-        Self::refresh_list(&mut state);
-        Self { state: Arc::new(Mutex::new(state)) }
+        cc.egui_ctx.set_visuals(visuals(app.progress.theme.as_deref().unwrap_or("Dark")));
+        cc.egui_ctx.set_zoom_factor(app.progress.text_scale.unwrap_or(1.0));
+        app
     }
 
-    fn refresh_list(state: &mut AppState) {
-        match rust_game::exercise::load_all(&state.lessons_root) {
-            Ok(list) => {
-                state.exercises = list
-                    .into_iter()
-                    .map(|e| (e.meta.id, e.meta.title, e.meta.difficulty))
-                    .collect();
+    /// Reads the lessons and the progress from disk again.
+    fn reload(&mut self) {
+        if self.lessons.is_empty() {
+            self.output.clear();
+        }
+        match exercise::load_all(&self.lessons_root) {
+            Ok(lessons) => {
+                if lessons.is_empty() {
+                    self.output = format!("There are no lessons in \"{}\". Set the folder at the bottom left.", self.lessons_root);
+                }
+                self.lessons = lessons;
             }
-            Err(e) => {
-                state.last_output = format!("Error loading lessons: {e}");
-            }
+            Err(e) => self.output = format!("{e:#}"),
+        }
+        match persistence::load() {
+            Ok(progress) => self.progress = progress,
+            Err(e) => self.output = format!("{e:#}"),
+        }
+        if self.selected_lesson().is_none() {
+            self.pick_first_open();
         }
     }
 
-    fn run_engine_check(state: &mut AppState) {
-        if let Some(id) = state.selected_id.clone() {
-            let out = (|| -> Result<String> {
-                // Load exercise
-                let ex = rust_game::exercise::load_all(&state.lessons_root)?
-                    .into_iter()
-                    .find(|e| e.meta.id == id)
-                    .ok_or_else(|| anyhow::anyhow!("Exercise not found"))?;
-                let file = ex.working_file()?;
-                if !file.exists() {
-                    return Ok("Working file not found. Use Start first.".to_string());
+    fn change_progress(&mut self, change: impl FnOnce(&mut Progress)) {
+        match persistence::update(change).and_then(|()| persistence::load()) {
+            Ok(progress) => self.progress = progress,
+            Err(e) => self.output = format!("{e:#}"),
+        }
+    }
+
+    fn is_open(&self, ex: &Exercise) -> bool {
+        exercise::is_unlocked(&self.lessons, &self.progress, &ex.meta.id)
+    }
+
+    fn is_done(&self, ex: &Exercise) -> bool {
+        self.progress.is_completed(&ex.meta.id)
+    }
+
+    fn selected_lesson(&self) -> Option<&Exercise> {
+        self.lessons.iter().find(|ex| Some(&ex.meta.id) == self.selected.as_ref())
+    }
+
+    fn pick(&mut self, id: Option<String>) {
+        self.selected = id;
+        self.quiz_picks.clear();
+        self.quiz = self.selected_lesson().and_then(|ex| quiz::load_quiz(&ex.root).ok().flatten());
+    }
+
+    fn pick_first_open(&mut self) {
+        self.pick(self.lessons.iter().find(|ex| self.is_open(ex) && !self.is_done(ex)).map(|ex| ex.meta.id.clone()));
+    }
+
+    fn next_open(&self) -> Option<&Exercise> {
+        exercise::next_open(&self.lessons, &self.progress, self.selected.as_ref()?)
+    }
+
+    /// Runs a command and says how it went. Returns whether it worked.
+    fn run(&mut self, command: Command, done: &str) -> bool {
+        let result = engine::run(self.lessons_root.clone(), command);
+        self.reload_progress();
+        self.output = match &result {
+            Ok(()) => done.to_string(),
+            Err(e) => format!("{e:#}"),
+        };
+        result.is_ok()
+    }
+
+    fn reload_progress(&mut self) {
+        if let Ok(progress) = persistence::load() {
+            self.progress = progress;
+        }
+    }
+
+    /// Hands the lesson's file to another program, the learner's editor or the file manager.
+    fn hand_over<T>(&mut self, ex: &Exercise, open: impl FnOnce(&Path) -> Result<T>) {
+        if let Err(e) = ex.working_file().and_then(|file| open(&file)) {
+            self.output = format!("{e:#}");
+        }
+    }
+
+    fn start_check(&mut self, ctx: &egui::Context, id: String) {
+        let (send, receive) = mpsc::channel();
+        let (lessons_root, ctx) = (self.lessons_root.clone(), ctx.clone());
+        thread::spawn(move || {
+            let _ = send.send(engine::check(&lessons_root, &id, None));
+            ctx.request_repaint();
+        });
+        self.checking = Some(receive);
+        self.output = "Running the tests...".to_string();
+    }
+
+    fn finish_check(&mut self, result: Result<CheckReport>) {
+        self.reload_progress();
+        match result {
+            Ok(report) if report.passed => {
+                self.output = "All tests passed.".to_string();
+                if report.points > 0 {
+                    self.output += &format!(" You got {} points.", report.points);
                 }
-                let timeout = ex.meta.timeout_secs.unwrap_or(15);
-                let outcome = rust_game::grader::grade(&ex, &file, timeout)?;
-                // Update progress similar to CLI engine
-                let mut prog = rust_game::persistence::load().unwrap_or_default();
-                let entry = prog.exercises.entry(ex.meta.id.clone()).or_default();
-                entry.attempts += 1;
-                if outcome.passed {
-                    entry.completed = true;
+                if let Some(next) = self.next_open() {
+                    let (id, title) = (next.meta.id.clone(), next.meta.title.clone());
+                    self.output += &format!("\nNext is {title}.");
+                    self.pick(Some(id));
                 }
-                rust_game::persistence::save(&prog)?;
-                if outcome.passed {
-                    Ok("All tests passed 🎉".to_string())
-                } else {
-                    let mut s = String::new();
-                    if !outcome.stdout.is_empty() { s.push_str("stdout:\n"); s.push_str(&outcome.stdout); }
-                    if !outcome.stderr.is_empty() { s.push_str("\nstderr:\n"); s.push_str(&outcome.stderr); }
-                    if s.is_empty() { s = "Some tests failed".to_string(); }
-                    Ok(s)
-                }
-            })();
-            let msg = match out { Ok(s) => s, Err(e) => format!("{e}") };
-            // On success, auto-select next lesson if available
-            if msg.starts_with("All tests passed") {
-                if let Ok(list) = rust_game::exercise::load_all(&state.lessons_root) {
-                    if let Some((idx, _)) = list.iter().enumerate().find(|(_, e)| Some(&e.meta.id) == state.selected_id.as_ref()) {
-                        if idx + 1 < list.len() {
-                            state.selected_id = Some(list[idx + 1].meta.id.clone());
-                            state.last_output = format!("{}\n→ Next unlocked: {}", msg, list[idx + 1].meta.id);
-                            return;
-                        }
+            }
+            Ok(report) => self.output = report.output,
+            Err(e) => self.output = format!("{e:#}"),
+        }
+    }
+
+    fn log_in(&mut self, register: bool) {
+        let user = if register {
+            storage::register_user(&self.username, &self.password).map(Some)
+        } else {
+            storage::authenticate(&self.username, &self.password)
+        };
+        self.password.clear();
+        match user {
+            Ok(Some(user)) => {
+                self.output = format!("Logged in as {}.", user.username);
+                self.change_progress(|p| {
+                    p.current_user_id = Some(user.id);
+                    p.current_username = Some(user.username);
+                });
+            }
+            Ok(None) => self.output = "Wrong username or password.".to_string(),
+            Err(e) => self.output = format!("{e:#}"),
+        }
+    }
+
+    fn top_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.heading("RustLearn");
+            ui.menu_button("Resources", |ui| {
+                for (name, url) in RESOURCES {
+                    if ui.button(name).clicked() {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                        ui.close_menu();
                     }
                 }
+            });
+
+            let theme = self.progress.theme.clone().unwrap_or_else(|| "Dark".to_string());
+            egui::ComboBox::from_id_source("theme").selected_text(&theme).show_ui(ui, |ui| {
+                for name in THEMES {
+                    if ui.selectable_label(theme == name, name).clicked() {
+                        ui.ctx().set_visuals(visuals(name));
+                        self.change_progress(|p| p.theme = Some(name.to_string()));
+                    }
+                }
+            });
+            for (label, step) in [("A-", -0.1), ("A+", 0.1)] {
+                if ui.button(label).on_hover_text("Text size").clicked() {
+                    let zoom = (ui.ctx().zoom_factor() + step).clamp(0.8, 1.6);
+                    ui.ctx().set_zoom_factor(zoom);
+                    self.change_progress(|p| p.text_scale = Some(zoom));
+                }
             }
-            state.last_output = msg;
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                match self.progress.current_username.clone() {
+                    Some(name) => {
+                        let mut open = false;
+                        ui.menu_button(name, |ui| {
+                            open = true;
+                            self.account_menu(ui);
+                        });
+                        self.confirm_clear &= open;
+                    }
+                    None => {
+                        ui.menu_button("Log in", |ui| self.login_form(ui));
+                    }
+                }
+            });
+        });
+    }
+
+    fn login_form(&mut self, ui: &mut egui::Ui) {
+        ui.set_min_width(300.0);
+        ui.label("The account stays on this computer.");
+        ui.horizontal(|ui| {
+            ui.label("Username");
+            ui.text_edit_singleline(&mut self.username);
+        });
+        ui.horizontal(|ui| {
+            ui.label("Password");
+            ui.add(egui::TextEdit::singleline(&mut self.password).password(!self.show_password));
+            ui.checkbox(&mut self.show_password, "Show");
+        });
+        let filled = !self.username.is_empty() && !self.password.is_empty();
+        ui.horizontal(|ui| {
+            for (label, register) in [("Log in", false), ("Register", true)] {
+                if ui.add_enabled(filled, egui::Button::new(label)).clicked() {
+                    self.log_in(register);
+                    ui.close_menu();
+                }
+            }
+        });
+    }
+
+    fn account_menu(&mut self, ui: &mut egui::Ui) {
+        ui.set_min_width(240.0);
+        if ui.button("Log out").clicked() {
+            self.change_progress(|p| {
+                p.current_user_id = None;
+                p.current_username = None;
+            });
+            ui.close_menu();
         }
+        let label = if self.confirm_clear { "Yes, delete my solutions and points" } else { "Start over from lesson one" };
+        if ui.button(label).clicked() {
+            if self.confirm_clear {
+                self.run(Command::ClearAll, "Everything is back to the start.");
+                self.pick_first_open();
+                ui.close_menu();
+            }
+            self.confirm_clear = !self.confirm_clear;
+        }
+    }
+
+    fn lesson_list(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Search lessons").desired_width(150.0));
+            ui.checkbox(&mut self.only_incomplete, "Hide finished");
+        });
+        ui.separator();
+
+        let query = self.filter.to_lowercase();
+        let mut clicked = None;
+        egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
+            let mut tier = "";
+            for ex in &self.lessons {
+                let (done, open) = (self.is_done(ex), self.is_open(ex));
+                let found = ex.meta.id.contains(&query) || ex.meta.title.to_lowercase().contains(&query);
+                if !found || (done && self.only_incomplete) {
+                    continue;
+                }
+                if tier != ex.meta.difficulty {
+                    tier = &ex.meta.difficulty;
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(tier).strong());
+                }
+                let mut text = RichText::new(format!("{}  {}", if done { "✔" } else if open { "•" } else { "🔒" }, ex.meta.title));
+                if done {
+                    text = text.color(green(ui));
+                } else if !open {
+                    text = text.color(ui.visuals().text_color());
+                }
+                if ui.selectable_label(self.selected.as_ref() == Some(&ex.meta.id), text).clicked() {
+                    clicked = Some((ex.meta.id.clone(), open));
+                }
+            }
+        });
+        match clicked {
+            Some((id, true)) => {
+                self.pick(Some(id));
+                self.output.clear();
+            }
+            Some((_, false)) => self.output = "That one is locked. Finish the lesson above it first.".to_string(),
+            None => {}
+        }
+    }
+
+    fn lessons_folder(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label("Lessons folder");
+            let field = ui.add(egui::TextEdit::singleline(&mut self.lessons_root).desired_width(110.0));
+            if ui.button("Reload").on_hover_text("F5").clicked() || field.lost_focus() {
+                self.reload();
+            }
+        });
+    }
+
+    fn actions(&mut self, ui: &mut egui::Ui) {
+        let Some(ex) = self.selected_lesson().cloned() else { return };
+        let id = ex.meta.id.clone();
+        let started = ex.working_file().is_ok_and(|file| file.exists());
+        let attempted = self.progress.exercises.get(&id).is_some_and(|entry| entry.attempts > 0);
+        let logged_in = self.progress.current_user_id.is_some();
+        let idle = self.checking.is_none();
+
+        if !logged_in {
+            ui.label("Log in or register at the top right to start a lesson.");
+        }
+        ui.horizontal_wrapped(|ui| {
+            let button = |ui: &mut egui::Ui, enabled: bool, label: &str| ui.add_enabled(enabled, egui::Button::new(label)).clicked();
+
+            if !started
+                && button(ui, logged_in, "Start")
+                && self.run(Command::Start { id: id.clone() }, "Your file is open. Change it, save it, then press Check.")
+            {
+                self.hand_over(&ex, util::open_in_editor);
+            }
+            if started && button(ui, logged_in, "Open in editor") {
+                self.hand_over(&ex, util::open_in_editor);
+            }
+            if button(ui, started && logged_in && idle, "Check") {
+                self.start_check(ui.ctx(), id.clone());
+            }
+            if button(ui, true, "Hint") {
+                self.output = ex.meta.hint.clone().unwrap_or_else(|| "This lesson has no hint.".to_string());
+            }
+            for (label, file) in [("Explanation", &ex.explanation_md), ("Solution", &ex.solution_rs)] {
+                let Some(file) = file else { continue };
+                let show = ui.add_enabled(attempted, egui::Button::new(label));
+                if show.on_disabled_hover_text("Opens after your first Check").clicked() {
+                    self.output = fs::read_to_string(file).unwrap_or_else(|e| format!("{e:#}"));
+                }
+            }
+            if started && button(ui, logged_in, "Show in folder") {
+                self.hand_over(&ex, util::reveal_in_file_manager);
+            }
+            if button(ui, started && logged_in && idle, "Start over") {
+                let mine = ex.working_file().ok().and_then(|file| fs::read_to_string(file).ok()).unwrap_or_default();
+                if self.run(Command::Reset { id: id.clone() }, "") {
+                    let done = format!("Your file is back to how the lesson starts. This is what you had:\n\n{mine}");
+                    self.run(Command::Start { id: id.clone() }, &done);
+                }
+            }
+            if button(ui, self.next_open().is_some(), "Next ▶") {
+                let next = self.next_open().map(|ex| ex.meta.id.clone());
+                self.pick(next);
+                self.output.clear();
+            }
+        });
+    }
+
+    fn lesson(&mut self, ui: &mut egui::Ui) {
+        let lesson = self.selected_lesson().cloned();
+        if let Some(ex) = &lesson {
+            ui.heading(&ex.meta.title);
+            let mut facts = ex.meta.difficulty.clone();
+            if let Some(entry) = self.progress.exercises.get(&ex.meta.id).filter(|entry| entry.attempts > 0) {
+                facts += &format!(", checked {} time{}", entry.attempts, if entry.attempts == 1 { "" } else { "s" });
+                if entry.completed {
+                    facts += &format!(", {} points", entry.points_earned);
+                }
+                if let Some(best) = entry.best_duration_secs {
+                    facts += &format!(", best time {}:{:02}", best / 60, best % 60);
+                }
+            }
+            ui.label(facts);
+        }
+        if !self.output.is_empty() {
+            ui.add_space(6.0);
+            read_only(ui, self.output.trim());
+        }
+        if let Some(ex) = &lesson {
+            ui.add_space(6.0);
+            let mine = ex.working_file().ok().filter(|file| file.exists());
+            match &mine {
+                Some(file) => ui.label(format!("Your file, {}", file.display())),
+                None => ui.label("How it starts"),
+            };
+            let code = fs::read_to_string(mine.as_ref().unwrap_or(&ex.starter_rs)).unwrap_or_default();
+            read_only(ui, code.trim_end());
+            self.quiz(ui, &ex.meta.id);
+        }
+    }
+
+    fn quiz(&mut self, ui: &mut egui::Ui, id: &str) {
+        let Some(quiz) = &self.quiz else { return };
+        ui.add_space(6.0);
+        ui.label(RichText::new(&quiz.title).strong());
+        for (number, question) in quiz.questions.iter().enumerate() {
+            ui.label(&question.prompt);
+            ui.horizontal_wrapped(|ui| {
+                let pick = self.quiz_picks.get(&number).copied();
+                for (i, option) in question.options.iter().enumerate() {
+                    if ui.radio(pick == Some(i), option).clicked() {
+                        self.quiz_picks.insert(number, i);
+                    }
+                }
+                match pick {
+                    Some(i) if i == question.answer_index => ui.label(RichText::new("✔ Right").color(green(ui))),
+                    Some(_) => ui.label("Not that one."),
+                    None => ui.label(""),
+                }
+            });
+        }
+        let all_right = quiz.questions.iter().enumerate().all(|(number, q)| self.quiz_picks.get(&number) == Some(&q.answer_index));
+        let recorded = self.progress.exercises.get(id).is_some_and(|entry| entry.quiz_completed);
+        if all_right && !recorded {
+            self.change_progress(|p| p.exercises.entry(id.to_string()).or_default().quiz_completed = true);
+        }
+    }
+
+    fn footer(&self, ui: &mut egui::Ui) {
+        let done = self.lessons.iter().filter(|ex| self.is_done(ex)).count();
+        let rank = match done * 100 / self.lessons.len().max(1) {
+            0..=24 => "Novice",
+            25..=49 => "Bronze",
+            50..=74 => "Silver",
+            75..=99 => "Gold",
+            _ => "Platinum",
+        };
+        let mut text = format!("{done} of {} lessons done, {} points, {rank}", self.lessons.len(), self.progress.total_points);
+        if !self.progress.badges.is_empty() {
+            text += &format!(". Badges: {}", self.progress.badges.join(", "));
+        }
+        ui.label(text);
+    }
+}
+
+/// Text in a frame that can be selected and copied but not changed.
+fn read_only(ui: &mut egui::Ui, mut text: &str) {
+    egui::Frame::none().fill(ui.visuals().extreme_bg_color).rounding(4.0).inner_margin(6.0).show(ui, |ui| {
+        ui.add(egui::TextEdit::multiline(&mut text).code_editor().frame(false).desired_rows(1).desired_width(f32::INFINITY));
+    });
+}
+
+fn green(ui: &egui::Ui) -> Color32 {
+    if ui.visuals().dark_mode { Color32::from_rgb(80, 200, 120) } else { Color32::from_rgb(20, 115, 60) }
+}
+
+fn visuals(theme: &str) -> egui::Visuals {
+    match theme {
+        "Light" => egui::Visuals::light(),
+        "Ocean" => egui::Visuals {
+            override_text_color: Some(Color32::from_rgb(208, 230, 255)),
+            panel_fill: Color32::from_rgb(10, 25, 47),
+            window_fill: Color32::from_rgb(16, 36, 64),
+            extreme_bg_color: Color32::from_rgb(6, 16, 31),
+            ..egui::Visuals::dark()
+        },
+        _ => egui::Visuals { panel_fill: Color32::from_rgb(22, 24, 28), ..egui::Visuals::dark() },
     }
 }
 
 impl eframe::App for GuiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        let mut state = self.state.lock().unwrap();
-        // Keyboard shortcut: F5 refreshes lesson list
         if ctx.input(|i| i.key_pressed(egui::Key::F5)) {
-            Self::refresh_list(&mut state);
-            state.last_output = "Lessons refreshed".to_string();
+            self.reload();
+        }
+        if let Some(result) = self.checking.as_ref().and_then(|check| check.try_recv().ok()) {
+            self.checking = None;
+            self.finish_check(result);
         }
 
-        egui::TopBottomPanel::top("top").frame(
-            egui::Frame::default().fill(egui::Color32::from_rgb(30, 34, 40)).inner_margin(egui::Margin::symmetric(12.0, 8.0))
-        ).show(ctx, |ui| {
-            ui.columns(3, |columns| {
-                columns[0].horizontal(|ui| {
-                    ui.heading("RustLearn");
-                    ui.add_space(16.0);
-                    ui.label(egui::RichText::new("Beautiful. Fast. Safe.").italics().weak());
-                });
-                columns[1].with_layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight), |ui| {
-                    egui::menu::bar(ui, |ui| {
-                        ui.menu_button("Resources", |ui| {
-                            if ui.button("Rust Book").clicked() { let _ = webbrowser::open("https://doc.rust-lang.org/book/"); ui.close_menu(); }
-                            if ui.button("Rust by Example").clicked() { let _ = webbrowser::open("https://doc.rust-lang.org/rust-by-example/"); ui.close_menu(); }
-                            if ui.button("Rustlings").clicked() { let _ = webbrowser::open("https://github.com/rust-lang/rustlings"); ui.close_menu(); }
-                            if ui.button("Exercism – Rust").clicked() { let _ = webbrowser::open("https://exercism.org/tracks/rust"); ui.close_menu(); }
-                            if ui.button("Cheats.rs").clicked() { let _ = webbrowser::open("https://cheats.rs/"); ui.close_menu(); }
-                            if ui.button("Rust Design Patterns").clicked() { let _ = webbrowser::open("https://rust-unofficial.github.io/patterns/"); ui.close_menu(); }
-                            if ui.button("Awesome Rust").clicked() { let _ = webbrowser::open("https://github.com/rust-unofficial/awesome-rust"); ui.close_menu(); }
-                            if ui.button("Tokio – Async").clicked() { let _ = webbrowser::open("https://tokio.rs/"); ui.close_menu(); }
-                            if ui.button("Bevy – Game Engine").clicked() { let _ = webbrowser::open("https://bevyengine.org/"); ui.close_menu(); }
-                            if ui.button("Rust Course").clicked() { let _ = webbrowser::open("https://www.youtube.com/watch?v=rQ_J9WH6CGk"); ui.close_menu(); }
-                        });
-                    });
-                    egui::ComboBox::from_id_source("theme_selector")
-                        .selected_text("Theme")
-                        .show_ui(ui, |ui| {
-                            if ui.selectable_label(false, "Dark").clicked() { let mut v = egui::Visuals::dark(); v.window_rounding = 8.0.into(); v.panel_fill = egui::Color32::from_rgb(22,24,28); ctx.set_visuals(v); }
-                            if ui.selectable_label(false, "Light").clicked() { let mut v = egui::Visuals::light(); v.window_rounding = 8.0.into(); v.panel_fill = egui::Color32::from_rgb(245,246,248); ctx.set_visuals(v); }
-                            if ui.selectable_label(false, "Ocean").clicked() { let mut v = egui::Visuals::dark(); v.override_text_color = Some(egui::Color32::from_rgb(208, 230, 255)); v.panel_fill = egui::Color32::from_rgb(10, 25, 47); ctx.set_visuals(v); }
-                        });
-                    if ui.button("Refresh").on_hover_text("Reload lessons (F5)").clicked() { Self::refresh_list(&mut state); }
-                });
-                columns[2].with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    egui::menu::bar(ui, |ui| {
-                        let p = rust_game::persistence::load().ok();
-                        let (logged_in, label) = match &p {
-                            Some(pp) if pp.current_user_id.is_some() => {
-                                let name = pp.current_username.clone().unwrap_or_else(|| "User".into());
-                                let avatar = pp.avatar.clone().unwrap_or_else(|| "🦀".into());
-                                (true, format!("{} {}", avatar, name))
-                            }
-                            _ => (false, "Log in".to_string()),
-                        };
-                        ui.menu_button(WidgetText::from(label), |ui| {
-                            if logged_in {
-                                ui.label("Status: Logged in");
-                                if ui.button("Fresh Start (Clear All)").clicked() {
-                                    let _ = rust_game::engine::run(state.lessons_root.clone(), rust_game::engine::Command::ClearAll);
-                                    state.last_output = "All local progress and attempts cleared".to_string();
-                                }
-                                if ui.button("Logout").clicked() {
-                                    if let Ok(mut pp) = rust_game::persistence::load() {
-                                        pp.current_user_id = None; pp.current_username = None; let _ = rust_game::persistence::save(&pp);
-                                    }
-                                    state.last_output = "Logged out".to_string();
-                                    state.auth_password.clear();
-                                    ui.close_menu();
-                                }
-                            } else {
-                                ui.label("Status: Not logged in");
-                                ui.horizontal(|ui| { ui.label("Username"); ui.text_edit_singleline(&mut state.auth_username); });
-                                ui.horizontal(|ui| {
-                                    ui.label("Password");
-                                    let show_now = state.auth_show_password;
-                                    let mut te = egui::TextEdit::singleline(&mut state.auth_password);
-                                    if !show_now { te = te.password(true); }
-                                    ui.add(te);
-                                    ui.checkbox(&mut state.auth_show_password, "Show");
-                                });
-                                if ui.button("Login").clicked() {
-                                    match rust_game::storage::authenticate(&state.auth_username, &state.auth_password) {
-                                        Ok(Some(u)) => {
-                                            let mut pp = rust_game::persistence::load().unwrap_or_default();
-                                            pp.current_user_id = Some(u.id);
-                                            pp.current_username = Some(u.username);
-                                            let _ = rust_game::persistence::save(&pp);
-                                            state.last_output = format!("Logged in as {}", pp.current_username.clone().unwrap_or_default());
-                                            state.auth_password.clear();
-                                            ui.close_menu();
-                                        }
-                                        Ok(None) => { state.last_output = "Invalid username or password".to_string(); }
-                                        Err(e) => { state.last_output = format!("Login error: {e}"); }
-                                    }
-                                }
-                                if ui.button("Register").clicked() {
-                                    if !state.auth_username.is_empty() && !state.auth_password.is_empty() {
-                                        let _ = rust_game::storage::register_user(&state.auth_username, &state.auth_password);
-                                        if let Ok(Some(u)) = rust_game::storage::authenticate(&state.auth_username, &state.auth_password) {
-                                            let mut pp = rust_game::persistence::load().unwrap_or_default();
-                                            pp.current_user_id = Some(u.id);
-                                            pp.current_username = Some(u.username);
-                                            let _ = rust_game::persistence::save(&pp);
-                                            state.last_output = format!("Registered and logged in as {}", pp.current_username.clone().unwrap_or_default());
-                                            state.auth_password.clear();
-                                            ui.close_menu();
-                                        }
-                                    }
-                                }
-                            }
-                        });
-                    });
-                    ui.add_space(8.0);
-                    let mut lr = state.lessons_root.clone();
-                    ui.add(egui::TextEdit::singleline(&mut lr).hint_text("lessons path"));
-                    if lr != state.lessons_root { state.lessons_root = lr; }
-                    if let Ok(p) = rust_game::persistence::load() {
-                        ui.separator();
-                        ui.label(egui::RichText::new(p.avatar.clone().unwrap_or_else(|| "🦀".to_string())).size(18.0));
-                        ui.label(egui::RichText::new(format!("{} ({})", p.display_name.clone().unwrap_or_else(|| "Player".into()), p.total_points)).monospace());
-                        ui.menu_button("Profile", |ui| {
-                            let mut prog = p.clone();
-                            let mut name = prog.display_name.clone().unwrap_or_else(|| "Player".to_string());
-                            ui.label("Display name");
-                            ui.text_edit_singleline(&mut name);
-                            prog.display_name = Some(name);
-                            ui.label("Avatar");
-                            let mut av = prog.avatar.clone().unwrap_or_else(|| "🦀".to_string());
-                            ui.text_edit_singleline(&mut av);
-                            prog.avatar = Some(av);
-                            ui.label("Theme");
-                            let mut theme = prog.theme.clone().unwrap_or_else(|| "Dark".to_string());
-                            egui::ComboBox::from_id_source("theme_profile").selected_text(theme.clone()).show_ui(ui, |ui| {
-                                for t in ["Dark","Light","Ocean"] { ui.selectable_value(&mut theme, t.to_string(), t); }
-                            });
-                            prog.theme = Some(theme);
-                            if ui.button("Save").clicked() { let _ = rust_game::persistence::save(&prog); ui.close_menu(); }
-                        });
-                    }
-                });
-            });
+        egui::TopBottomPanel::top("top").show(ctx, |ui| self.top_bar(ui));
+        egui::TopBottomPanel::bottom("footer").show(ctx, |ui| self.footer(ui));
+        egui::SidePanel::left("lessons").min_width(280.0).show(ctx, |ui| {
+            egui::TopBottomPanel::bottom("folder").show_inside(ui, |ui| self.lessons_folder(ui));
+            self.lesson_list(ui);
         });
-
-        egui::TopBottomPanel::bottom("bottom").frame(
-            egui::Frame::default().fill(egui::Color32::from_rgb(30, 34, 40)).inner_margin(egui::Margin::symmetric(12.0, 8.0))
-        ).show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.small("© RustLearn");
-                ui.add_space(12.0);
-                if let Ok(list) = rust_game::exercise::load_all(&state.lessons_root) {
-                    let total = list.len();
-                    if let Ok(p) = rust_game::persistence::load() {
-                        let done = p.exercises.values().filter(|e| e.completed).count();
-                        let badge = match (done * 100) / (total.max(1)) {
-                            0..=24 => "Novice",
-                            25..=49 => "Bronze",
-                            50..=74 => "Silver",
-                            75..=99 => "Gold",
-                            _ => "Platinum",
-                        };
-                        ui.small(format!("Progress: {done}/{total} – Badge: {badge}"));
-                    }
-                }
-            });
-        });
-        egui::SidePanel::left("left").resizable(true).min_width(280.0).frame(
-            egui::Frame::default().fill(egui::Color32::from_rgb(24, 26, 31)).inner_margin(egui::Margin::same(10.0))
-        ).show(ctx, |ui| {
-            ui.heading("Exercises");
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut state.filter_text).hint_text("Search lessons..."));
-                ui.toggle_value(&mut state.show_only_incomplete, egui::RichText::new("Incomplete").small());
-            });
-            ui.add_space(6.0);
-            let progress = rust_game::persistence::load().ok();
-            let filtered: Vec<(usize, (String, String, String))> = state
-                .exercises
-                .iter().cloned().enumerate()
-                .filter(|(_, (id, title, _))| {
-                    let q = state.filter_text.to_lowercase();
-                    if q.is_empty() { true } else { id.to_lowercase().contains(&q) || title.to_lowercase().contains(&q) }
-                })
-                .collect();
-            egui::ScrollArea::vertical().auto_shrink([false;2]).show(ui, |ui| {
-                let items = filtered;
-                let mut current: Option<String> = None;
-                for (index, (id, title, diff)) in items.into_iter().map(|(i, v)| (i, v)) {
-                    if current.as_deref() != Some(&diff) {
-                        current = Some(diff.clone());
-                        ui.separator();
-                        ui.label(egui::RichText::new(current.clone().unwrap()).small().strong());
-                    }
-                    let completed = progress.as_ref().and_then(|p| p.exercises.get(&id)).map(|ep| ep.completed).unwrap_or(false);
-                    if state.show_only_incomplete && completed { continue; }
-                    let locked = !Self::is_unlocked(&state, &id);
-                    let check = if completed { "✓" } else if locked { "🔒" } else { "•" };
-                    let is_selected = state.selected_id.as_ref() == Some(&id);
-                    let row = ui.add_sized([ui.available_width(), 28.0], egui::SelectableLabel::new(is_selected, format!("{}  {}", check, title)));
-                    if row.clicked() {
-                        if !locked { state.selected_id = Some(id.clone()); }
-                        let logged_in = rust_game::persistence::load().ok().and_then(|p| p.current_user_id).is_some();
-                        if !logged_in {
-                            state.last_output = "User must be logged in to attempt this".to_string();
-                            state.show_output_tab = true;
-                        }
-                    }
-                    ui.horizontal(|ui| {
-                        let badge = match diff.as_str() {
-                            "beginner" => egui::RichText::new("BEGINNER").color(egui::Color32::from_rgb(80, 200, 120)),
-                            "intermediate" => egui::RichText::new("INTERMEDIATE").color(egui::Color32::from_rgb(255, 170, 0)),
-                            _ => egui::RichText::new("ADVANCED").color(egui::Color32::from_rgb(255, 90, 90)),
-                        };
-                        ui.label(badge);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(egui::RichText::new(id).small().weak());
-                        });
-                    });
-                    ui.separator();
-                }
-            });
-        });
-
-        egui::TopBottomPanel::bottom("actions").frame(
-            egui::Frame::default().fill(egui::Color32::from_rgb(26, 29, 35)).inner_margin(egui::Margin::same(12.0))
-        ).show(ctx, |ui| {
-            ui.heading("Actions");
-            ui.horizontal(|ui| {
-                let has_sel = state.selected_id.is_some();
-                let logged_in = rust_game::persistence::load().ok().and_then(|p| p.current_user_id).is_some();
-                let locked = if let Some(sel) = &state.selected_id { !Self::is_unlocked(&state, sel) } else { true };
-                if ui.add_enabled(has_sel && !locked && logged_in, egui::Button::new("Start")).clicked() {
-                    if let Some(id) = state.selected_id.clone() {
-                        let res = (|| -> Result<()> {
-                            let ex = rust_game::engine::Command::Start { id };
-                            rust_game::engine::run(state.lessons_root.clone(), ex)?;
-                            let id = state.selected_id.clone().unwrap();
-                            rust_game::engine::run(state.lessons_root.clone(), rust_game::engine::Command::Open { id })?;
-                            Ok(())
-                        })();
-                        if let Err(e) = res { state.last_output = format!("{e}"); }
-                    }
-                }
-                if ui.add_enabled(has_sel && logged_in, egui::Button::new("Open")).clicked() {
-                    if let Some(id) = state.selected_id.clone() {
-                        let res = (|| -> Result<()> {
-                            let ex = rust_game::engine::Command::Open { id };
-                            rust_game::engine::run(state.lessons_root.clone(), ex)?;
-                            Ok(())
-                        })();
-                        if let Err(e) = res { state.last_output = format!("{e}"); }
-                    }
-                }
-                if ui.add_enabled(has_sel && logged_in, egui::Button::new("Reset Solution")).clicked() {
-                    if let Some(id) = state.selected_id.clone() {
-                        let res = (|| -> Result<()> {
-                            rust_game::engine::run(state.lessons_root.clone(), rust_game::engine::Command::Reset { id: id.clone() })?;
-                            rust_game::engine::run(state.lessons_root.clone(), rust_game::engine::Command::Start { id: id.clone() })?;
-                            rust_game::engine::run(state.lessons_root.clone(), rust_game::engine::Command::Open { id })?;
-                            Ok(())
-                        })();
-                        if let Err(e) = res { state.last_output = format!("{e}"); }
-                    }
-                }
-                if ui.add_enabled(has_sel && logged_in, egui::Button::new("Reveal File")).clicked() {
-                    if let Some(id) = state.selected_id.clone() {
-                        let out = (|| -> Result<String> {
-                            let ex = rust_game::exercise::load_all(&state.lessons_root)?
-                                .into_iter().find(|e| e.meta.id == id)
-                                .ok_or_else(|| anyhow::anyhow!("Exercise not found"))?;
-                            let path = ex.working_file()?;
-                            let _ = rust_game::util::reveal_in_file_manager(&path);
-                            Ok(format!("Working file: {}", path.display()))
-                        })();
-                        state.last_output = match out { Ok(s) => s, Err(e) => format!("{e}") };
-                    }
-                }
-                if ui.add_enabled(has_sel && logged_in, egui::Button::new("Check")).clicked() {
-                    Self::run_engine_check(&mut state);
-                }
-                if ui.add_enabled(has_sel && logged_in, egui::Button::new("Reset")).clicked() {
-                    if let Some(id) = state.selected_id.clone() {
-                        let res = (|| -> Result<()> {
-                            let ex = rust_game::engine::Command::Reset { id };
-                            rust_game::engine::run(state.lessons_root.clone(), ex)?;
-                            Ok(())
-                        })();
-                        if let Err(e) = res { state.last_output = format!("{e}"); }
-                    }
-                }
-                if ui.add_enabled(has_sel, egui::Button::new("Hint")).clicked() {
-                    if let Some(id) = state.selected_id.clone() {
-                        let out = (|| -> Result<String> {
-                            let ex = rust_game::exercise::load_all(&state.lessons_root)?
-                                .into_iter().find(|e| e.meta.id == id)
-                                .ok_or_else(|| anyhow::anyhow!("Exercise not found"))?;
-                            Ok(ex.meta.hint.unwrap_or_else(|| "No hint available.".to_string()))
-                        })();
-                        state.last_output = match out { Ok(s) => s, Err(e) => format!("{e}") };
-                    }
-                }
-                if ui.add_enabled(has_sel, egui::Button::new("Next ▶")).clicked() {
-                    if let Some(cur) = state.selected_id.clone() {
-                        if let Some(next_id) = Self::next_unlocked_id(&state, &cur) {
-                            state.selected_id = Some(next_id);
-                        } else {
-                            state.last_output = "No further unlocked lesson".to_string();
-                        }
-                    }
-                }
-            });
-        });
-        egui::CentralPanel::default().frame(egui::Frame::default().fill(egui::Color32::from_rgb(26, 29, 35)).inner_margin(egui::Margin::same(12.0))).show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                if ui.selectable_label(!state.show_output_tab, "Details").clicked() { state.show_output_tab = false; }
-                if ui.selectable_label(state.show_output_tab, "Output").clicked() { state.show_output_tab = true; }
-                ui.separator();
-                ui.label("Text size");
-                let mut scale = state.text_scale;
-                if ui.add(egui::Slider::new(&mut scale, 0.8..=1.6).show_value(false)).changed() {
-                    state.text_scale = scale;
-                    let mut style = (*ctx.style()).clone();
-                    style.text_styles.iter_mut().for_each(|(_, f)| f.size *= scale);
-                    ctx.set_style(style);
-                    if let Ok(mut p) = rust_game::persistence::load() {
-                        p.text_scale = Some(scale);
-                        let _ = rust_game::persistence::save(&p);
-                    }
-                }
-            });
-            ui.separator();
-            egui::ScrollArea::vertical().id_source("lesson").show(ui, |ui| {
-            if !state.show_output_tab {
-                egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
-                    ui.heading("Details");
-                    if let Some(sel) = &state.selected_id {
-                        if let Ok(list) = rust_game::exercise::load_all(&state.lessons_root) {
-                            if let Some(ex) = list.into_iter().find(|e| &e.meta.id == sel) {
-                                ui.label(format!("Title: {}", ex.meta.title));
-                                ui.label(format!("Difficulty: {}", ex.meta.difficulty));
-                                if let Some(h) = ex.meta.hint.as_deref() { ui.label(format!("Hint: {h}")); }
-                                let can_view = {
-                                    if let Ok(p) = rust_game::persistence::load() {
-                                        p.exercises
-                                            .get(&ex.meta.id)
-                                            .map(|ep| ep.attempts > 0)
-                                            .unwrap_or(false)
-                                    } else {
-                                        false
-                                    }
-                                };
-                                if let Some(sol) = ex.solution_rs.clone() {
-                                    ui.separator();
-                                    if ui.add_enabled(can_view, egui::Button::new("View Solution")).clicked() {
-                                        let preview = std::fs::read_to_string(&sol)
-                                            .map(|s| {
-                                                let limited: String = s.lines().take(60).collect::<Vec<_>>().join("\n");
-                                                format!("Solution: {}\n{}{}", sol.display(), limited, if s.lines().count() > 60 { "\n..." } else { "" })
-                                            })
-                                            .unwrap_or_else(|e| format!("Failed to load solution: {e}"));
-                                        state.last_output = preview;
-                                        state.show_output_tab = true;
-                                    }
-                                    ui.label(egui::RichText::new(format!("Solution available: {}", sol.display())).small().weak());
-                                }
-                                if let Some(exp) = ex.explanation_md.clone() {
-                                    ui.separator();
-                                    if ui.add_enabled(can_view, egui::Button::new("Open Explanation in Output")).clicked() {
-                                        state.last_output = std::fs::read_to_string(&exp).unwrap_or_else(|_| "Failed to load explanation".to_string());
-                                        state.show_output_tab = true;
-                                    }
-                                    ui.label(egui::RichText::new(format!("Source: {}", exp.display())).small().weak());
-                                }
-                                if let Ok(p) = rust_game::persistence::load() {
-                                    if let Some(ep) = p.exercises.get(&ex.meta.id) {
-                                        ui.label(format!("Attempts: {}", ep.attempts));
-                                        ui.label(format!("Completed: {}", ep.completed));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                });
-            } else {
-                ui.horizontal(|ui| {
-                    ui.heading("Output");
-                    let has_sel = state.selected_id.is_some();
-                    let logged_in = rust_game::persistence::load().ok().and_then(|p| p.current_user_id).is_some();
-                    let locked = if let Some(sel) = &state.selected_id { !Self::is_unlocked(&state, sel) } else { true };
-                    if ui.add_enabled(has_sel && !locked && logged_in, egui::Button::new("Start")).clicked() {
-                        if let Some(id) = state.selected_id.clone() {
-                            let res = (|| -> Result<()> {
-                                rust_game::engine::run(state.lessons_root.clone(), rust_game::engine::Command::Start { id: id.clone() })?;
-                                rust_game::engine::run(state.lessons_root.clone(), rust_game::engine::Command::Open { id })?;
-                                Ok(())
-                            })();
-                            if let Err(e) = res { state.last_output = format!("{e}"); }
-                        }
-                    }
-                    if ui.add_enabled(has_sel && logged_in, egui::Button::new("Open")).clicked() {
-                        if let Some(id) = state.selected_id.clone() {
-                            let _ = rust_game::engine::run(state.lessons_root.clone(), rust_game::engine::Command::Open { id });
-                        }
-                    }
-                    if ui.add_enabled(has_sel, egui::Button::new("Next ▶")).clicked() {
-                        if let Some(cur) = state.selected_id.clone() {
-                            if let Some(next_id) = Self::next_unlocked_id(&state, &cur) {
-                                state.selected_id = Some(next_id);
-                            } else {
-                                state.last_output = "No further unlocked lesson".to_string();
-                            }
-                        }
-                    }
-                });
-                egui::ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
-                    ui.add(egui::TextEdit::multiline(&mut state.last_output).font(egui::TextStyle::Monospace).desired_rows(18).desired_width(f32::INFINITY));
-                });
-            }
-            if let Some(sel) = &state.selected_id {
-                if let Ok(list) = rust_game::exercise::load_all(&state.lessons_root) {
-                    if let Some(ex) = list.into_iter().find(|e| &e.meta.id == sel) {
-                        ui.label(format!("Title: {}", ex.meta.title));
-                        ui.label(format!("Difficulty: {}", ex.meta.difficulty));
-                        if let Some(h) = ex.meta.hint.as_deref() { ui.label(format!("Hint: {h}")); }
-                        if let Ok(Some(qz)) = rust_game::quiz::load_quiz(&ex.root) {
-                            ui.separator();
-                            ui.label(egui::RichText::new(qz.title).strong());
-                            for (qi, q) in qz.questions.iter().enumerate() {
-                                ui.label(format!("Q{}: {}", qi + 1, q.prompt));
-                                let mut selected: Option<usize> = None;
-                                for (i, opt) in q.options.iter().enumerate() {
-                                    if ui.selectable_label(false, opt).clicked() { selected = Some(i); }
-                                }
-                                if let Some(i) = selected {
-                                    let correct = i == q.answer_index;
-                                    let msg = if correct { "✅ Correct!" } else { "❌ Try again." };
-                                    ui.label(msg);
-                                    if correct {
-                                        if let Ok(mut p) = rust_game::persistence::load() {
-                                            let e = p.exercises.entry(ex.meta.id.clone()).or_default();
-                                            e.quiz_completed = true;
-                                            let _ = rust_game::persistence::save(&p);
-                                        }
-                                    }
-                                }
-                                ui.add_space(8.0);
-                            }
-                        }
-                        if let Ok(p) = rust_game::persistence::load() {
-                            if let Some(ep) = p.exercises.get(&ex.meta.id) {
-                                ui.label(format!("Attempts: {}", ep.attempts));
-                                ui.label(format!("Completed: {}", ep.completed));
-                                if let Some(b) = ep.best_duration_secs { ui.label(format!("Best time: {}s", b)); }
-                                if let Some(l) = ep.last_duration_secs { ui.label(format!("Last time: {}s", l)); }
-                                if ep.points_earned > 0 { ui.label(format!("Points: {}", ep.points_earned)); }
-                            }
-                            if !p.badges.is_empty() {
-                                ui.separator();
-                                ui.label("Badges:");
-                                for b in &p.badges { ui.label(format!("🏅 {}", b)); }
-                            }
-                        }
-                        if let Ok(path) = ex.working_file() {
-                            ui.separator();
-                            ui.label("Edit your solution here:");
-                            ui.monospace(path.display().to_string());
-                        }
-                    }
-                }
-            }
-            });
+        egui::TopBottomPanel::bottom("actions").show(ctx, |ui| self.actions(ui));
+        egui::CentralPanel::default().show(ctx, |ui| {
+            // A new message starts at the top again.
+            let id = (&self.selected, &self.output);
+            egui::ScrollArea::vertical().id_source(id).auto_shrink([false; 2]).show(ui, |ui| self.lesson(ui));
         });
     }
 }
 
-fn main() {
-    let options = eframe::NativeOptions::default();
-    if let Err(e) = eframe::run_native(
-        "Rust Learn GUI",
-        options,
-        Box::new(|cc| Box::new(GuiApp::new(cc))),
-    ) {
-        eprintln!("GUI error: {e}");
-    }
+fn main() -> eframe::Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_inner_size([1000.0, 720.0]),
+        ..Default::default()
+    };
+    eframe::run_native("RustLearn", options, Box::new(|cc| Box::new(GuiApp::new(cc))))
 }
