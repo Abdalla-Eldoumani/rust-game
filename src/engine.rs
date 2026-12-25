@@ -80,18 +80,13 @@ fn cmd_start(lessons_root: &str, id: &str) -> Result<()> {
     if !force && !exercise::is_unlocked(&exercise::load_all(lessons_root)?, &persistence::load()?, id) {
         anyhow::bail!("Exercise '{}' is locked. Complete the previous lesson first (or set RUST_GAME_FORCE=1).", id);
     }
-    let work_dir = ex
-        .working_file()?
-        .parent()
-        .map(|p| p.to_path_buf())
-        .unwrap();
-    fs::create_dir_all(&work_dir)?;
     let work_file = ex.working_file()?;
     if work_file.exists() {
-        println!("Working copy already exists at {:?}", work_file);
+        println!("Working copy already exists at {}", work_file.display());
     } else {
+        fs::create_dir_all(work_file.parent().unwrap())?;
         fs::copy(&ex.starter_rs, &work_file)?;
-        println!("Initialized working copy at {:?}", work_file);
+        println!("Initialized working copy at {}", work_file.display());
     }
     let now = now();
     persistence::update(|prog| {
@@ -161,7 +156,7 @@ pub fn check(lessons_root: &str, id: &str, timeout: Option<u64>) -> Result<Check
     if let Some(user) = user {
         storage::record_attempt(user, id, outcome.passed, duration, now)?;
     }
-    Ok(CheckReport { passed: outcome.passed, output: outcome.stdout + &outcome.stderr, points })
+    Ok(CheckReport { passed: outcome.passed, output: outcome.output, points })
 }
 
 fn award_badges(prog: &mut persistence::Progress, points: u32) {
@@ -245,7 +240,7 @@ fn cmd_reset(lessons_root: &str, id: &str) -> Result<()> {
     let ex = load_by_id(lessons_root, id)?;
     let dir = ex.working_file()?.parent().unwrap().to_path_buf();
     if dir.exists() { fs::remove_dir_all(&dir)?; println!("Reset working dir {}", dir.display()); } else { println!("No working dir for {}", id); }
-    let sandbox = util::data_dir()?.join("sandboxes").join(id.replace('/', "_"));
+    let sandbox = grader::sandboxes_dir()?.join(id.replace('/', "_"));
     if sandbox.exists() { fs::remove_dir_all(&sandbox)?; println!("Reset sandbox dir {}", sandbox.display()); }
     Ok(())
 }
@@ -263,10 +258,7 @@ fn cmd_check_all(lessons_root: &str) -> Result<()> {
         let out = grader::grade(&ex, &source, timeout)?;
         let mark = if out.passed { passed += 1; "✓" } else { "✗" };
         println!("{} {} - {}", mark, ex.meta.id, if out.passed { "pass" } else { "fail" });
-        if !out.passed {
-            if !out.stdout.is_empty() { println!("stdout:\n{}", out.stdout); }
-            if !out.stderr.is_empty() { println!("stderr:\n{}", out.stderr); }
-        }
+        if !out.passed { println!("{}", out.output); }
     }
     println!("Summary: {passed}/{total} passed");
     Ok(())
@@ -301,7 +293,7 @@ fn cmd_solution(lessons_root: &str, id: &str) -> Result<()> {
 }
 
 fn cmd_clear_all() -> Result<()> {
-    for dir in [Exercise::working_dir()?, util::data_dir()?.join("sandboxes")] {
+    for dir in [Exercise::working_dir()?, grader::sandboxes_dir()?] {
         if dir.exists() { fs::remove_dir_all(&dir)?; }
     }
     let user = persistence::update(|prog| {
