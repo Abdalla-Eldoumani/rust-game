@@ -3,7 +3,11 @@
 use anyhow::{Context, Result};
 use std::{env, path::{Path, PathBuf}, process::Command};
 
+/// `~/.rustlearn`, or wherever RUSTLEARN_DIR points.
 pub fn data_dir() -> Result<PathBuf> {
+    if let Some(dir) = env::var_os("RUSTLEARN_DIR") {
+        return Ok(dir.into());
+    }
     let base = dirs::home_dir().context("home dir not found")?;
     Ok(base.join(".rustlearn"))
 }
