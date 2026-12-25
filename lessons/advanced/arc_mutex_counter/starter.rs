@@ -2,9 +2,7 @@
 /// Return the final count.
 ///
 /// Hint: Use `std::sync::{Arc, Mutex}` and `std::thread`.
-pub fn parallel_count(threads: usize, iters: usize) -> i32 {
-    // Starter placeholder for compilation.
-    (threads * iters) as i32
+pub fn parallel_count(_threads: usize, _iters: usize) -> i32 {
+    // TODO: share a counter, spawn the threads, join them, return the count
+    0
 }
-
-
