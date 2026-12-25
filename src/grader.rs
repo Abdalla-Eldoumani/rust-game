@@ -86,6 +86,7 @@ fn sandbox_dir_for(ex: &Exercise) -> Result<std::path::PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::tempdir;
 
     fn make_ex(tmp: &std::path::Path, code: &str, tests: &str) -> Exercise {
         let root = tmp.join("lesson");
