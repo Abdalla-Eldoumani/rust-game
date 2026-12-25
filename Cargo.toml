@@ -2,6 +2,10 @@
 name = "rust-game"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.89"
+description = "A small desktop app for learning Rust by fixing short exercises that it tests for you"
+license = "MIT"
+repository = "https://github.com/Abdalla-Eldoumani/rust-game"
 default-run = "rust-game-gui"
 
 [dependencies]
