@@ -16,16 +16,30 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
-pub enum Commands {
+enum Commands {
+    /// Every lesson, and which ones are open
     List,
+    /// Make your own copy of a lesson to work on
     Start { id: String },
+    /// Open your copy in $EDITOR
     Open { id: String },
-    Check { id: String, #[arg(long)] timeout: Option<u64> },
+    /// Run the lesson's tests on your copy
+    Check {
+        id: String,
+        /// Seconds the tests get before they're stopped
+        #[arg(long)]
+        timeout: Option<u64>,
+    },
     Hint { id: String },
+    /// Lessons, attempts and points so far
     Progress,
+    /// Throw your copy of a lesson away
     Reset { id: String },
+    /// Run every lesson's tests, on your copy or on the starter if you have none
     CheckAll,
+    /// Check that every lesson folder has what it needs
     Validate,
+    /// Print the official solution
     Solution { id: String },
 }
 
