@@ -8,11 +8,16 @@ use walkdir::WalkDir;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ExerciseMeta {
+    /// The lesson's folder under `lessons/`, for example `intro/variables`.
+    #[serde(default)]
     pub id: String,
     pub title: String,
     pub difficulty: String,
     pub hint: Option<String>,
     pub timeout_secs: Option<u64>,
+    /// Crates the lesson needs, written the way Cargo.toml writes them.
+    #[serde(default)]
+    pub dependencies: toml::Table,
 }
 
 #[derive(Debug, Clone)]
@@ -58,13 +63,11 @@ pub fn load_all(lessons_root: &str) -> Result<Vec<Exercise>> {
         let root = entry.path().parent().unwrap().to_path_buf();
         let meta_toml = fs::read_to_string(entry.path())
             .with_context(|| format!("Reading {:?}", entry.path()))?;
-        #[derive(Deserialize)]
-        struct PartialMeta { title: String, difficulty: String, hint: Option<String>, timeout_secs: Option<u64> }
-        let pm: PartialMeta = toml::from_str(&meta_toml)
+        let mut meta: ExerciseMeta = toml::from_str(&meta_toml)
             .with_context(|| format!("Parsing {:?}", entry.path()))?;
 
         let rel_root = root.strip_prefix(Path::new(lessons_root)).unwrap_or(&root);
-        let id = rel_root
+        meta.id = rel_root
             .components()
             .map(|c| c.as_os_str().to_string_lossy().to_string())
             .collect::<Vec<_>>()
@@ -79,7 +82,7 @@ pub fn load_all(lessons_root: &str) -> Result<Vec<Exercise>> {
         }
 
         out.push(Exercise {
-            meta: ExerciseMeta { id, title: pm.title, difficulty: pm.difficulty, hint: pm.hint, timeout_secs: pm.timeout_secs },
+            meta,
             root,
             starter_rs,
             tests_rs,
